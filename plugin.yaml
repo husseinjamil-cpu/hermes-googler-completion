@@ -1,0 +1,5 @@
+name: googler-completion
+version: 1.0.0
+description: Deterministic Telegram completion workflow for Googler attention items.
+provides_hooks:
+  - pre_gateway_dispatch
