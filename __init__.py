@@ -144,13 +144,15 @@ def pending(k):
 
     return x
 
-def setp(k, ids, text):
+def setp(k, ids=None, text="", kind="attention_complete", payload=None):
     d = load(P, {})
     n = datetime.now(timezone.utc)
 
     d[k] = {
-        "ids": ids,
+        "type": kind,
+        "ids": ids or [],
         "text": text,
+        "payload": payload or {},
         "expires": (n + timedelta(minutes=15)).isoformat(),
     }
 
@@ -181,6 +183,74 @@ def hook(event, gateway, session_store=None, **kw):
             "❎ Googler completion cancelled. Nothing was changed.",
         )
         return {"action": "skip", "reason": "googler-cancel"}
+
+    if p and YES.match(text) and p.get("type") == "calendar_create":
+        data=p.get("payload") or {}
+        gapi=Path.home()/"skills"/"productivity"/"google-workspace"/"scripts"/"google_api.py"
+        cmd=["python3",str(gapi),"calendar","create","--summary",str(data.get("summary") or "Untitled event"),"--start",str(data.get("start") or ""),"--end",str(data.get("end") or "")]
+        if data.get("location"): cmd += ["--location",str(data.get("location"))]
+        try:
+            q=subprocess.run(cmd,capture_output=True,text=True,timeout=120)
+            clear(k)
+            if q.returncode==0:
+                send(gateway,event,"✅ Calendar event created.")
+                return {"action":"skip","reason":"calendar-created"}
+            send(gateway,event,"⚠️ Calendar create failed.\n"+(q.stderr or q.stdout).strip()[:300])
+            return {"action":"skip","reason":"calendar-create-failed"}
+        except Exception as exc:
+            clear(k)
+            send(gateway,event,f"⚠️ Calendar create failed: {str(exc)[:200]}")
+            return {"action":"skip","reason":"calendar-create-exception"}
+
+    if p and YES.match(text) and p.get("type") == "calendar_delete":
+        data=p.get("payload") or {}
+        event_id=str(data.get("event_id") or "")
+        gapi=Path.home()/"skills"/"productivity"/"google-workspace"/"scripts"/"google_api.py"
+        if not event_id:
+            clear(k)
+            send(gateway,event,"⚠️ Calendar delete failed: missing event ID.")
+            return {"action":"skip","reason":"calendar-delete-missing-id"}
+        try:
+            q=subprocess.run(["python3",str(gapi),"calendar","delete",event_id],capture_output=True,text=True,timeout=120)
+            clear(k)
+            if q.returncode==0:
+                send(gateway,event,"✅ Calendar event deleted.")
+                return {"action":"skip","reason":"calendar-deleted"}
+            send(gateway,event,"⚠️ Calendar delete failed.\n"+(q.stderr or q.stdout).strip()[:300])
+            return {"action":"skip","reason":"calendar-delete-failed"}
+        except Exception as exc:
+            clear(k)
+            send(gateway,event,f"⚠️ Calendar delete failed: {str(exc)[:200]}")
+            return {"action":"skip","reason":"calendar-delete-exception"}
+
+    if p and YES.match(text) and p.get("type") == "calendar_update":
+        data=p.get("payload") or {}
+        old_id=str(data.get("old_event_id") or "")
+        gapi=Path.home()/"skills"/"productivity"/"google-workspace"/"scripts"/"google_api.py"
+        if not old_id:
+            clear(k)
+            send(gateway,event,"⚠️ Calendar update failed: missing original event ID.")
+            return {"action":"skip","reason":"calendar-update-missing-id"}
+        cmd=["python3",str(gapi),"calendar","create","--summary",str(data.get("summary") or "Untitled event"),"--start",str(data.get("start") or ""),"--end",str(data.get("end") or "")]
+        if data.get("location"):
+            cmd += ["--location",str(data.get("location"))]
+        try:
+            create=subprocess.run(cmd,capture_output=True,text=True,timeout=120)
+            if create.returncode != 0:
+                clear(k)
+                send(gateway,event,"⚠️ Calendar update failed while creating the revised event. The original event was left untouched.\n"+(create.stderr or create.stdout).strip()[:300])
+                return {"action":"skip","reason":"calendar-update-create-failed"}
+            delete=subprocess.run(["python3",str(gapi),"calendar","delete",old_id],capture_output=True,text=True,timeout=120)
+            clear(k)
+            if delete.returncode == 0:
+                send(gateway,event,"✅ Calendar event updated.")
+                return {"action":"skip","reason":"calendar-updated"}
+            send(gateway,event,"⚠️ The revised event was created, but I couldn’t delete the original event. Please review your calendar to avoid a duplicate.")
+            return {"action":"skip","reason":"calendar-update-delete-failed"}
+        except Exception as exc:
+            clear(k)
+            send(gateway,event,f"⚠️ Calendar update failed: {str(exc)[:200]}")
+            return {"action":"skip","reason":"calendar-update-exception"}
 
     if p and YES.match(text):
         active_ids = {str(i.get("id")) for i in active()}
@@ -231,8 +301,7 @@ def hook(event, gateway, session_store=None, **kw):
         send(
             gateway,
             event,
-            "✅ Confirmed. Gmail marked read and Attention closed.\n"
-            "Refreshing The Googler report now…",
+            "✅ Confirmed. Gmail marked read and Attention closed.",
         )
 
         try:
@@ -246,6 +315,202 @@ def hook(event, gateway, session_store=None, **kw):
             pass
 
         return {"action": "skip", "reason": "googler-confirmed"}
+
+    ADDCAL=re.compile(r"^\s*googler\s+add\s+calendar\s+(.+?)\s+(\d{1,2}:\d{2})\s+(.+?)\s*$",re.I)
+    am=ADDCAL.match(text)
+    if am:
+        datepart=am.group(1).strip()
+        timepart=am.group(2).strip()
+        tail=am.group(3).strip()
+        dubai=timezone(timedelta(hours=4))
+        nowd=datetime.now(dubai)
+        try:
+            location=""
+            duration_minutes=60
+            lm=re.search(r"\s+at\s+(.+?)\s*$",tail,re.I)
+            if lm:
+                location=lm.group(1).strip()
+                tail=tail[:lm.start()].strip()
+            dm=re.search(r"\s+for\s+(\d+)\s*(minutes?|mins?|hours?|hrs?)\s*$",tail,re.I)
+            if dm:
+                n=int(dm.group(1))
+                unit=dm.group(2).lower()
+                duration_minutes=n*60 if unit.startswith(("hour","hr")) else n
+                tail=tail[:dm.start()].strip()
+            summary=tail.strip()
+            if not summary:
+                raise ValueError("missing summary")
+            if datepart.lower()=="today":
+                day=nowd.date()
+            elif datepart.lower()=="tomorrow":
+                day=(nowd+timedelta(days=1)).date()
+            else:
+                parsed=None
+                for fmt in ("%d %b %Y","%d %B %Y","%d %b","%d %B"):
+                    try:
+                        parsed=datetime.strptime(datepart,fmt)
+                        break
+                    except ValueError:
+                        pass
+                if parsed is None:
+                    raise ValueError("unsupported date")
+                if parsed.year==1900:
+                    parsed=parsed.replace(year=nowd.year)
+                    if parsed.date()<nowd.date():
+                        parsed=parsed.replace(year=nowd.year+1)
+                day=parsed.date()
+            hh,mm=map(int,timepart.split(":"))
+            if hh>23 or mm>59 or duration_minutes<1:
+                raise ValueError("invalid time")
+            start=datetime(day.year,day.month,day.day,hh,mm,tzinfo=dubai)
+            end=start+timedelta(minutes=duration_minutes)
+            payload={"summary":summary,"start":start.isoformat(),"end":end.isoformat(),"location":location}
+            setp(k,ids=[],text=text,kind="calendar_create",payload=payload)
+            dur=f"{duration_minutes//60} hour" + ("s" if duration_minutes//60!=1 else "") if duration_minutes%60==0 else f"{duration_minutes} minutes"
+            loc=f"\n• Location: {location}" if location else ""
+            send(gateway,event,f"📅 Create this calendar event?\n\n• {summary}\n• {start.strftime('%A, %d %b %Y at %H:%M')}\n• Duration: {dur}{loc}\n\nReply **Confirm** or **Cancel**.")
+            return {"action":"skip","reason":"calendar-create-await-confirm"}
+        except Exception:
+            send(gateway,event,"⚠️ I couldn’t understand that calendar command. Example: Googler add calendar tomorrow 10:00 Dentist for 90 minutes at Dubai Healthcare City")
+            return {"action":"skip","reason":"calendar-create-parse-failed"}
+
+    DELCAL=re.compile(r"^\s*googler\s+delete\s+calendar\s+(.+?)\s*$",re.I)
+    dm=DELCAL.match(text)
+    if dm:
+        query=dm.group(1).strip()
+        dubai=timezone(timedelta(hours=4))
+        nowd=datetime.now(dubai)
+        start=nowd.replace(hour=0,minute=0,second=0,microsecond=0)
+        end=start+timedelta(days=30)
+        gapi=Path.home()/"skills"/"productivity"/"google-workspace"/"scripts"/"google_api.py"
+        try:
+            q=subprocess.run(["python3",str(gapi),"calendar","list","--start",start.isoformat(),"--end",end.isoformat(),"--max","100"],capture_output=True,text=True,timeout=120)
+            if q.returncode!=0:
+                send(gateway,event,"⚠️ Calendar search failed.\n"+(q.stderr or q.stdout).strip()[:300])
+                return {"action":"skip","reason":"calendar-delete-search-failed"}
+            items=json.loads(q.stdout or "[]")
+            matches=[i for i in items if query.lower() in str(i.get("summary") or "").lower()]
+            if not matches:
+                send(gateway,event,f"— No upcoming calendar event found matching: {query}")
+                return {"action":"skip","reason":"calendar-delete-no-match"}
+            if len(matches)>1:
+                lines=[]
+                for i in matches[:10]:
+                    lines.append(f"• <{str(i.get('start')or '')[:16]}> — {i.get('summary') or 'Untitled'}")
+                send(gateway,event,"⚠️ Multiple matching calendar events found. Please be more specific:\n"+"\n".join(lines))
+                return {"action":"skip","reason":"calendar-delete-multiple"}
+            i=matches[0]
+            payload={"event_id":str(i.get("id") or ""),"summary":str(i.get("summary") or "Untitled"),"start":str(i.get("start") or ""),"end":str(i.get("end") or ""),"location":str(i.get("location") or "")}
+            setp(k,ids=[],text=text,kind="calendar_delete",payload=payload)
+            loc=f"\n• Location: {payload['location']}" if payload["location"] else ""
+            send(gateway,event,"📅 Delete this calendar event?\n\n• {}\n• {}{}\n\nReply **Confirm** or **Cancel**.".format(payload["summary"],payload["start"][:16],loc))
+            return {"action":"skip","reason":"calendar-delete-await-confirm"}
+        except Exception as exc:
+            send(gateway,event,f"⚠️ Calendar search failed: {str(exc)[:200]}")
+            return {"action":"skip","reason":"calendar-delete-exception"}
+
+    UPCAL=re.compile(r"^\s*googler\s+(?:move|update)\s+calendar\s+(.+?)\s+to\s+(.+?)\s+(\d{1,2}:\d{2})(.*?)\s*$",re.I)
+    um=UPCAL.match(text)
+    if um:
+        query=um.group(1).strip()
+        datepart=um.group(2).strip()
+        timepart=um.group(3).strip()
+        opts=um.group(4).strip()
+        dubai=timezone(timedelta(hours=4))
+        nowd=datetime.now(dubai)
+        search_start=nowd.replace(hour=0,minute=0,second=0,microsecond=0)
+        search_end=search_start+timedelta(days=30)
+        gapi=Path.home()/"skills"/"productivity"/"google-workspace"/"scripts"/"google_api.py"
+        try:
+            q=subprocess.run(["python3",str(gapi),"calendar","list","--start",search_start.isoformat(),"--end",search_end.isoformat(),"--max","100"],capture_output=True,text=True,timeout=120)
+            if q.returncode!=0:
+                send(gateway,event,"⚠️ Calendar search failed.\n"+(q.stderr or q.stdout).strip()[:300])
+                return {"action":"skip","reason":"calendar-update-search-failed"}
+            items=json.loads(q.stdout or "[]")
+            matches=[i for i in items if query.lower() in str(i.get("summary") or "").lower()]
+            if not matches:
+                send(gateway,event,f"— No upcoming calendar event found matching: {query}")
+                return {"action":"skip","reason":"calendar-update-no-match"}
+            if len(matches)>1:
+                lines=[]
+                for i in matches[:10]:
+                    lines.append(f"• {str(i.get('start') or '')[:16]} — {i.get('summary') or 'Untitled'}")
+                send(gateway,event,"⚠️ Multiple matching calendar events found. Please be more specific:\n"+"\n".join(lines))
+                return {"action":"skip","reason":"calendar-update-multiple"}
+            old=matches[0]
+            old_start=datetime.fromisoformat(str(old.get("start")))
+            old_end=datetime.fromisoformat(str(old.get("end")))
+            duration_minutes=max(1,int((old_end-old_start).total_seconds()//60))
+            location=str(old.get("location") or "")
+            lm=re.search(r"\s+at\s+(.+?)\s*$",opts,re.I)
+            if lm:
+                location=lm.group(1).strip()
+                opts=opts[:lm.start()].strip()
+            dm2=re.search(r"(?:^|\s+)for\s+(\d+)\s*(minutes?|mins?|hours?|hrs?)\s*$",opts,re.I)
+            if dm2:
+                n=int(dm2.group(1))
+                unit=dm2.group(2).lower()
+                duration_minutes=n*60 if unit.startswith(("hour","hr")) else n
+                opts=opts[:dm2.start()].strip()
+            if opts:
+                raise ValueError("unsupported update options")
+            if datepart.lower()=="today":
+                day=nowd.date()
+            elif datepart.lower()=="tomorrow":
+                day=(nowd+timedelta(days=1)).date()
+            else:
+                parsed=None
+                for fmt in ("%d %b %Y","%d %B %Y","%d %b","%d %B"):
+                    try:
+                        parsed=datetime.strptime(datepart,fmt)
+                        break
+                    except ValueError:
+                        pass
+                if parsed is None:
+                    raise ValueError("unsupported date")
+                if parsed.year==1900:
+                    parsed=parsed.replace(year=nowd.year)
+                    if parsed.date()<nowd.date():
+                        parsed=parsed.replace(year=nowd.year+1)
+                day=parsed.date()
+            hh,mm=map(int,timepart.split(":"))
+            if hh>23 or mm>59 or duration_minutes<1:
+                raise ValueError("invalid time")
+            new_start=datetime(day.year,day.month,day.day,hh,mm,tzinfo=dubai)
+            new_end=new_start+timedelta(minutes=duration_minutes)
+            payload={"old_event_id":str(old.get("id") or ""),"summary":str(old.get("summary") or "Untitled"),"start":new_start.isoformat(),"end":new_end.isoformat(),"location":location}
+            setp(k,ids=[],text=text,kind="calendar_update",payload=payload)
+            dur=f"{duration_minutes//60} hour"+("s" if duration_minutes//60!=1 else "") if duration_minutes%60==0 else f"{duration_minutes} minutes"
+            loc=f"\n• Location: {location}" if location else ""
+            send(gateway,event,"📅 Update this calendar event?\n\n• {}\n• New time: {}\n• Duration: {}{}\n\nReply **Confirm** or **Cancel**.".format(payload["summary"],new_start.strftime("%A, %d %b %Y at %H:%M"),dur,loc))
+            return {"action":"skip","reason":"calendar-update-await-confirm"}
+        except Exception as exc:
+            send(gateway,event,f"⚠️ I couldn’t understand that calendar update: {str(exc)[:160]}")
+            return {"action":"skip","reason":"calendar-update-parse-failed"}
+
+    RUN=re.compile(r"^\s*(googler\s+(run|check|refresh)|run\s+googler)\s*[.!]?\s*$",re.I)
+    if RUN.match(text):
+        try:
+            subprocess.run(["hermes","cron","run",CRON],capture_output=True,text=True,timeout=180)
+        except Exception:
+            send(gateway,event,"⚠️ I couldn’t run The Googler.")
+        return {"action":"skip","reason":"googler-manual-run"}
+
+    CAL=re.compile(r"^\s*(?:googler\s+)?calendar\s+(today|tomorrow|7(?:\s+days)?|15(?:\s+days)?|30(?:\s+days)?)\s*[.!]?\s*$",re.I)
+    cm=CAL.match(text)
+    if cm:
+        arg=cm.group(1).lower()
+        script=Path.home()/"scripts"/"calendar-schedule.py"
+        try:
+            q=subprocess.run(["python3",str(script),arg],capture_output=True,text=True,timeout=120)
+            if q.returncode==0:
+                out=(q.stdout or "").strip() or "📆 No calendar output."
+                send(gateway,event,out)
+            else:
+                send(gateway,event,"⚠️ Calendar check failed.\n"+(q.stderr or q.stdout).strip()[:300])
+        except Exception as exc:
+            send(gateway,event,f"⚠️ Calendar check failed: {str(exc)[:200]}")
+        return {"action":"skip","reason":"calendar-manual-run"}
 
     if "googler" not in text.lower() or not DONE.search(text):
         return None
